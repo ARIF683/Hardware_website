@@ -337,7 +337,10 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     supabaseService.setAuthHandlers({
       getAccessToken: () => authService.activeAccessToken(),
-      refreshSession: () => authService.refreshSession(),
+      ensureFreshToken: () => authService.ensureFreshAccessToken(),
+      refreshSession: (failedToken?: string) => authService.refreshSession(failedToken),
+      verifySessionOnUnauthorized: (failedToken: string) =>
+        authService.verifyActiveSessionAfterApi401(failedToken),
       onAuthExpired: (reason?: string) => authService.forceSessionExpiredSignOut(reason)
     });
 
@@ -1008,7 +1011,10 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
-        void refreshFromSupabase(true);
+        void authService
+          .ensureFreshAccessToken()
+          .catch(() => '')
+          .then(() => refreshFromSupabase(true));
       }
     };
     const handleOnline = () => {

@@ -312,7 +312,9 @@ export const StoreProfileSyncCodec = {
 
 export interface SupabaseAuthHandlers {
   getAccessToken: () => string;
-  refreshSession: () => Promise<boolean>;
+  ensureFreshToken?: () => Promise<string>;
+  refreshSession: (failedToken?: string) => Promise<boolean>;
+  verifySessionOnUnauthorized?: (failedToken: string) => Promise<boolean>;
   onAuthExpired: (reason?: string) => void;
 }
 
@@ -328,7 +330,9 @@ class SupabaseService {
   private activeStoreProfileId = PROFILE_CLIENT_ID;
   private activeStoreProfileTeamId: string | null = null;
   private accessTokenProvider: (() => string) | null = null;
-  private refreshSessionHandler: (() => Promise<boolean>) | null = null;
+  private ensureFreshTokenHandler: (() => Promise<string>) | null = null;
+  private refreshSessionHandler: ((failedToken?: string) => Promise<boolean>) | null = null;
+  private verifySessionOnUnauthorizedHandler: ((failedToken: string) => Promise<boolean>) | null = null;
   private onAuthExpiredHandler: ((reason?: string) => void) | null = null;
 
   constructor() {
@@ -367,7 +371,9 @@ class SupabaseService {
 
   public setAuthHandlers(handlers: SupabaseAuthHandlers) {
     this.accessTokenProvider = handlers.getAccessToken;
+    this.ensureFreshTokenHandler = handlers.ensureFreshToken || null;
     this.refreshSessionHandler = handlers.refreshSession;
+    this.verifySessionOnUnauthorizedHandler = handlers.verifySessionOnUnauthorized || null;
     this.onAuthExpiredHandler = handlers.onAuthExpired;
   }
 
@@ -437,7 +443,12 @@ class SupabaseService {
     init: RequestInit = {},
     isMutation = false
   ): Promise<Response> {
-    let token = this.getActiveBearer();
+    let token = this.ensureFreshTokenHandler
+      ? await this.ensureFreshTokenHandler()
+      : this.getActiveBearer();
+    if (!token) {
+      token = this.getActiveBearer();
+    }
     if (!token) {
       this.onAuthExpiredHandler?.('Please sign in to access store data.');
       throw new Error('Authentication required. Please sign in.');
@@ -449,7 +460,8 @@ class SupabaseService {
     });
 
     if (resp.status === 401 && this.refreshSessionHandler) {
-      const refreshed = await this.refreshSessionHandler();
+      const failedToken = token;
+      const refreshed = await this.refreshSessionHandler(failedToken);
       if (refreshed) {
         token = this.getActiveBearer();
         if (token) {
@@ -460,6 +472,17 @@ class SupabaseService {
         }
       }
       if (resp.status === 401) {
+        // Never log the entire app out because of an Edge Function 401 (e.g., verify_jwt config on sign-cloudinary-upload)
+        if (url.includes('/functions/v1/')) {
+          return resp;
+        }
+        if (this.verifySessionOnUnauthorizedHandler) {
+          const sessionStillAlive = await this.verifySessionOnUnauthorizedHandler(token);
+          if (!sessionStillAlive) {
+            throw new Error('Session expired. Please sign in again.');
+          }
+          return resp;
+        }
         this.onAuthExpiredHandler?.('Your session has expired. Please sign in again.');
         throw new Error('Session expired. Please sign in again.');
       }

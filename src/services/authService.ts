@@ -1,10 +1,13 @@
 import { UserAccount } from '../types';
+import { parseJwtExpMs, isJwtExpiringSoon } from '../utils/jwt';
 import {
   cleanSupabaseUrl,
   isValidCustomSupabaseUrl,
   SUPABASE_KEY,
   SUPABASE_URL,
 } from './supabaseService';
+
+export { parseJwtExpMs, isJwtExpiringSoon };
 
 export const MAX_AUTH_TRIES = 5;
 export const MIN_PASSWORD_LENGTH = 8;
@@ -15,9 +18,11 @@ export const RESEND_COOLDOWN_MS = 60_000;
 
 const EMAIL_REGEX = /^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
-// Stored session token keys (kept in sessionStorage only — never isAuthed/isAdmin trust flags)
+// Stored session token keys (persisted in localStorage so sessions survive restarts/mobile tab suspension; never store spoofable isAuthed/isAdmin flags)
 const KEY_ACCESS_TOKEN = 'hardware_auth_access_token';
 const KEY_REFRESH_TOKEN = 'hardware_auth_refresh_token';
+const ACCESS_TOKEN_REFRESH_BUFFER_MS = 60_000;
+const REFRESH_LOCK_NAME = 'hardware_supabase_auth_refresh_lock';
 const KEY_FAILS = 'hardware_auth_login_fails';
 const KEY_LOCK_UNTIL = 'hardware_auth_lock_until';
 const KEY_LOCK_STRIKES = 'hardware_auth_lock_strikes';
@@ -278,7 +283,9 @@ class AuthService {
   private lockInterval: ReturnType<typeof setInterval> | null = null;
   private otpInterval: ReturnType<typeof setInterval> | null = null;
   private resendInterval: ReturnType<typeof setInterval> | null = null;
+  private backgroundRefreshInterval: ReturnType<typeof setInterval> | null = null;
   private refreshPromise: Promise<boolean> | null = null;
+  private pendingNetworkBootstrapRetry = false;
 
   public onRolesChangedListener: ((rolesJson: string, updatedAt: number) => void) | null = null;
   public onTokenRefreshedListener: (() => void) | null = null;
@@ -290,11 +297,23 @@ class AuthService {
     removeStorage('hardware_auth_is_admin');
     removeStorage('hardware_auth_current_user_email');
     removeStorage('hardware_auth_registered_users');
-    removeStorage(KEY_ACCESS_TOKEN);
-    removeStorage(KEY_REFRESH_TOKEN);
 
-    const existingAccess = getSessionTokenString(KEY_ACCESS_TOKEN);
-    const existingRefresh = getSessionTokenString(KEY_REFRESH_TOKEN);
+    // Read persistent localStorage tokens; migrate any legacy sessionStorage tokens once
+    let existingAccess = getStorageString(KEY_ACCESS_TOKEN);
+    let existingRefresh = getStorageString(KEY_REFRESH_TOKEN);
+    const legacySessionAccess = getSessionTokenString(KEY_ACCESS_TOKEN);
+    const legacySessionRefresh = getSessionTokenString(KEY_REFRESH_TOKEN);
+    if (!existingAccess && legacySessionAccess) {
+      existingAccess = legacySessionAccess;
+      setStorageString(KEY_ACCESS_TOKEN, existingAccess);
+    }
+    if (!existingRefresh && legacySessionRefresh) {
+      existingRefresh = legacySessionRefresh;
+      setStorageString(KEY_REFRESH_TOKEN, existingRefresh);
+    }
+    if (legacySessionAccess) removeSessionToken(KEY_ACCESS_TOKEN);
+    if (legacySessionRefresh) removeSessionToken(KEY_REFRESH_TOKEN);
+
     this.inMemoryAccessToken = existingAccess;
     this.inMemoryRefreshToken = existingRefresh;
 
@@ -342,6 +361,64 @@ class AuthService {
     if (this.otpExpiresAt > now) this.startOtpCountdown();
     if (this.resendAvailableAt > now) this.startResendCountdown();
 
+    if (typeof window !== 'undefined') {
+      // Keep tokens synced across multiple browser tabs & handle cross-tab explicit sign-out
+      window.addEventListener('storage', (evt: StorageEvent) => {
+        if (evt.key === null) {
+          // Storage was cleared globally
+          if (this.state.isAuthed || this.inMemoryAccessToken || this.inMemoryRefreshToken) {
+            this.forceSessionExpiredSignOut('You were signed out in another tab.');
+          }
+          return;
+        }
+        if (evt.key !== KEY_ACCESS_TOKEN && evt.key !== KEY_REFRESH_TOKEN) return;
+
+        const storedAccess = getStorageString(KEY_ACCESS_TOKEN);
+        const storedRefresh = getStorageString(KEY_REFRESH_TOKEN);
+        if (!storedAccess && !storedRefresh) {
+          if (this.state.isAuthed || this.inMemoryAccessToken || this.inMemoryRefreshToken) {
+            this.logout(false, true);
+          }
+          return;
+        }
+        if (storedAccess && storedAccess !== this.inMemoryAccessToken) {
+          this.inMemoryAccessToken = storedAccess;
+          if (storedRefresh) this.inMemoryRefreshToken = storedRefresh;
+          this.onTokenRefreshedListener?.();
+        } else if (storedRefresh && storedRefresh !== this.inMemoryRefreshToken) {
+          this.inMemoryRefreshToken = storedRefresh;
+        }
+      });
+
+      // Automatically retry session verification when network reconnects after offline startup
+      window.addEventListener('online', () => {
+        if (this.pendingNetworkBootstrapRetry && !this.state.isAuthed && this.activeRefreshToken()) {
+          void this.bootstrapSession();
+        }
+      });
+
+      // Proactively refresh near-expiry tokens when browser tab returns to foreground
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if (this.state.isAuthed) {
+            void this.ensureFreshAccessToken();
+          } else if (this.pendingNetworkBootstrapRetry && this.activeRefreshToken()) {
+            void this.bootstrapSession();
+          }
+        }
+      });
+
+      // Periodic background check so active sessions never silently hit JWT expiry
+      this.backgroundRefreshInterval = setInterval(() => {
+        if (this.state.isAuthed) {
+          const tok = this.activeAccessToken();
+          if (tok && isJwtExpiringSoon(tok, 180_000)) {
+            void this.refreshSession(tok);
+          }
+        }
+      }, 60_000);
+    }
+
     if (hasCandidateSession) {
       void this.bootstrapSession();
     }
@@ -371,21 +448,31 @@ class AuthService {
   }
 
   public activeAccessToken(): string {
-    return this.inMemoryAccessToken || getSessionTokenString(KEY_ACCESS_TOKEN);
+    const stored = getStorageString(KEY_ACCESS_TOKEN);
+    if (stored) {
+      this.inMemoryAccessToken = stored;
+      return stored;
+    }
+    return this.inMemoryAccessToken;
   }
 
   public activeRefreshToken(): string {
-    return this.inMemoryRefreshToken || getSessionTokenString(KEY_REFRESH_TOKEN);
+    const stored = getStorageString(KEY_REFRESH_TOKEN);
+    if (stored) {
+      this.inMemoryRefreshToken = stored;
+      return stored;
+    }
+    return this.inMemoryRefreshToken;
   }
 
   private saveSessionTokens(accessToken: string, refreshToken: string) {
     if (accessToken) {
       this.inMemoryAccessToken = accessToken;
-      setSessionTokenString(KEY_ACCESS_TOKEN, accessToken);
+      setStorageString(KEY_ACCESS_TOKEN, accessToken);
     }
     if (refreshToken) {
       this.inMemoryRefreshToken = refreshToken;
-      setSessionTokenString(KEY_REFRESH_TOKEN, refreshToken);
+      setStorageString(KEY_REFRESH_TOKEN, refreshToken);
     }
     this.onTokenRefreshedListener?.();
   }
@@ -419,8 +506,27 @@ class AuthService {
     return token ? `Bearer ${token}` : null;
   }
 
+  // Proactively refreshes access_token if missing or expiring within bufferMs
+  public async ensureFreshAccessToken(bufferMs = ACCESS_TOKEN_REFRESH_BUFFER_MS): Promise<string> {
+    const current = this.activeAccessToken();
+    const hasRefresh = Boolean(this.activeRefreshToken());
+    if (!current) {
+      if (hasRefresh) {
+        await this.refreshSession();
+        return this.activeAccessToken();
+      }
+      return '';
+    }
+    if (isJwtExpiringSoon(current, bufferMs) && hasRefresh) {
+      await this.refreshSession(current);
+      return this.activeAccessToken();
+    }
+    return current;
+  }
+
   // Validate session on page load strictly against /auth/v1/user and app_users
   public async bootstrapSession(): Promise<boolean> {
+    this.pendingNetworkBootstrapRetry = false;
     this.emit({ isVerifyingSession: true });
     try {
       if (!this.isSupabaseConfigured()) {
@@ -435,8 +541,8 @@ class AuthService {
       }
 
       let token = this.activeAccessToken();
-      if (!token && this.activeRefreshToken()) {
-        await this.refreshSession();
+      if ((!token || isJwtExpiringSoon(token, ACCESS_TOKEN_REFRESH_BUFFER_MS)) && this.activeRefreshToken()) {
+        await this.refreshSession(token);
         token = this.activeAccessToken();
       }
       if (!token) {
@@ -461,13 +567,27 @@ class AuthService {
         });
 
       let resp = await fetchUser(token);
-      if (resp.status === 401 && (await this.refreshSession())) {
+      if ((resp.status === 401 || resp.status === 403) && (await this.refreshSession(token))) {
         token = this.activeAccessToken();
         if (token) resp = await fetchUser(token);
       }
 
       if (!resp.ok) {
-        this.forceSessionExpiredSignOut('Your session has expired. Please sign in again.');
+        // Explicit server rejection of credentials/session -> clear tokens and prompt sign-in
+        if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+          this.forceSessionExpiredSignOut('Your session has expired. Please sign in again.');
+          return false;
+        }
+        // Transient 5xx / 429 rate-limit -> preserve stored tokens so connection recovery keeps user logged in
+        this.pendingNetworkBootstrapRetry = true;
+        this.emit({
+          isAuthed: false,
+          isAdmin: false,
+          currentUserEmail: null,
+          isVerifyingSession: false,
+          deepLinkMessage: null,
+          deepLinkError: 'Server temporarily unavailable while verifying session. Check connection and reload.',
+        });
         return false;
       }
 
@@ -491,16 +611,22 @@ class AuthService {
         isAdmin: resolvedAdmin,
         currentUserEmail: verifiedEmail,
         isVerifyingSession: false,
+        deepLinkError: null,
       });
       return true;
     } catch (e) {
-      console.warn('Session verification check failed:', e);
-      this.clearSessionTokens();
+      // Transient offline / network error -> DO NOT wipe persistent refresh tokens
+      console.warn('Session verification check failed (network/transient):', e);
+      this.pendingNetworkBootstrapRetry = Boolean(this.activeRefreshToken() || this.activeAccessToken());
       this.emit({
         isAuthed: false,
         isAdmin: false,
         currentUserEmail: null,
         isVerifyingSession: false,
+        deepLinkMessage: null,
+        deepLinkError: this.pendingNetworkBootstrapRetry
+          ? 'Offline or unstable network. Reconnect to resume your session automatically.'
+          : null,
       });
       return false;
     }
@@ -826,13 +952,40 @@ class AuthService {
     return true;
   }
 
-  public async refreshSession(): Promise<boolean> {
+  public async refreshSession(failedAccessToken?: string): Promise<boolean> {
     if (!this.isSupabaseConfigured()) return false;
+
+    // Fast path: if another request or tab already rotated the token away from failedAccessToken, reuse it immediately
+    const preCheckAccess = this.activeAccessToken();
+    if (
+      failedAccessToken &&
+      preCheckAccess &&
+      preCheckAccess !== failedAccessToken &&
+      !isJwtExpiringSoon(preCheckAccess, 15_000)
+    ) {
+      return true;
+    }
+
     if (this.refreshPromise) return this.refreshPromise;
 
-    this.refreshPromise = (async () => {
+    const executeRefresh = async (): Promise<boolean> => {
+      // Re-check inside lock/promise in case another tab rotated while waiting for lock
+      const latestAccess = this.activeAccessToken();
+      if (
+        failedAccessToken &&
+        latestAccess &&
+        latestAccess !== failedAccessToken &&
+        !isJwtExpiringSoon(latestAccess, 15_000)
+      ) {
+        return true;
+      }
+      if (!failedAccessToken && latestAccess && !isJwtExpiringSoon(latestAccess, 30_000)) {
+        return true;
+      }
+
       const currentRefresh = this.activeRefreshToken();
       if (!currentRefresh) return false;
+
       try {
         const { baseUrl, apiKey } = getSupabaseCredentials();
         const resp = await fetch(`${baseUrl}/auth/v1/token?grant_type=refresh_token`, {
@@ -864,6 +1017,19 @@ class AuthService {
           return false;
         }
         if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+          // If another tab concurrently rotated this refresh token into storage, recover using its token instead of logging out
+          const storedRefreshNow = getStorageString(KEY_REFRESH_TOKEN);
+          const storedAccessNow = getStorageString(KEY_ACCESS_TOKEN);
+          if (
+            storedRefreshNow &&
+            storedRefreshNow !== currentRefresh &&
+            storedAccessNow
+          ) {
+            this.inMemoryAccessToken = storedAccessNow;
+            this.inMemoryRefreshToken = storedRefreshNow;
+            this.onTokenRefreshedListener?.();
+            return true;
+          }
           this.forceSessionExpiredSignOut('Your session has expired. Please sign in again.');
           return false;
         }
@@ -871,12 +1037,58 @@ class AuthService {
       } catch (e) {
         console.warn('Session refresh network notice:', e);
         return false;
+      }
+    };
+
+    this.refreshPromise = (async () => {
+      try {
+        const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : null;
+        if (locks && typeof locks.request === 'function') {
+          return await locks.request(REFRESH_LOCK_NAME, executeRefresh);
+        }
+        return await executeRefresh();
       } finally {
         this.refreshPromise = null;
       }
     })();
 
     return this.refreshPromise;
+  }
+
+  // Confirms whether a post-refresh API 401 is a genuine expired session vs endpoint/function policy error
+  public async verifyActiveSessionAfterApi401(failedToken: string): Promise<boolean> {
+    const hasRefreshed = await this.refreshSession(failedToken);
+    const token = this.activeAccessToken();
+    if (!token) {
+      this.forceSessionExpiredSignOut('Your session has expired. Please sign in again.');
+      return false;
+    }
+
+    try {
+      const { baseUrl, apiKey } = getSupabaseCredentials();
+      const resp = await fetch(`${baseUrl}/auth/v1/user`, {
+        method: 'GET',
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (resp.ok) {
+        return true;
+      }
+      if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        if (!hasRefreshed && (await this.refreshSession(token))) {
+          return true;
+        }
+        this.forceSessionExpiredSignOut('Your session has expired. Please sign in again.');
+        return false;
+      }
+      // Transient 5xx/rate limit — keep active session
+      return true;
+    } catch (e) {
+      console.warn('API 401 session check skipped due to network error:', e);
+      return true;
+    }
   }
 
   public async refreshCurrentUserRole(): Promise<boolean> {
@@ -915,7 +1127,7 @@ class AuthService {
       };
 
       let { code, userObj } = await fetchUserInfo(token);
-      if (code === 401 && (await this.refreshSession())) {
+      if ((code === 401 || code === 403) && (await this.refreshSession(token))) {
         token = this.activeAccessToken();
         if (token) {
           const retried = await fetchUserInfo(token);
@@ -1483,7 +1695,7 @@ class AuthService {
         });
 
       let resp = await sendPut(token);
-      if (resp.status === 401 && (await this.refreshSession())) {
+      if ((resp.status === 401 || resp.status === 403) && (await this.refreshSession(token))) {
         token = this.activeAccessToken();
         if (token) resp = await sendPut(token);
       }
