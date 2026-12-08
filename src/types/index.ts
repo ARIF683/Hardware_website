@@ -123,6 +123,15 @@ export interface ShopProfile {
   upiId: string;
   currency: string;
   logo: string;
+  bankName?: string;
+  accountHolder?: string;
+  accountNumber?: string;
+  ifscCode?: string;
+  branchName?: string;
+  qrCodeUrl?: string | null;
+  signatureUrl?: string | null;
+  roleTitle?: string;
+  supervisorName?: string;
 }
 
 export interface DynamicUiConfig {
@@ -249,6 +258,10 @@ export interface RemoteStoreProfile {
   qrCodeUrl?: string | null;
   festivalConfigJson?: string | null;
   userRolesJson?: string | null;
+  storeGstMode?: string | null;
+  storeGstin?: string | null;
+  storeStateCode?: string | null;
+  gstin?: string | null;
   updatedAt: number;
 }
 

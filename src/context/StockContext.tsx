@@ -532,41 +532,97 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const applyRemoteStoreProfile = useCallback(
     (remoteStoreProfile: RemoteStoreProfile) => {
       if (!isAuthedRef.current) return;
+
+      let cleanBanner: string | null | undefined;
       if (remoteStoreProfile.bannerUrl !== undefined) {
-        const cleanBanner =
+        cleanBanner =
           remoteStoreProfile.bannerUrl && remoteStoreProfile.bannerUrl.trim() !== ''
             ? remoteStoreProfile.bannerUrl.trim()
             : null;
         setBannerUrl(cleanBanner);
         saveLocal('store_custom_banner', cleanBanner);
       }
+
+      let cleanLogo: string | null | undefined;
       if (remoteStoreProfile.logoUrl !== undefined) {
-        const cleanLogo =
+        cleanLogo =
           remoteStoreProfile.logoUrl && remoteStoreProfile.logoUrl.trim() !== ''
             ? remoteStoreProfile.logoUrl.trim()
             : null;
         setLogoUrl(cleanLogo);
         saveLocal('store_custom_logo', cleanLogo);
-        if (cleanLogo) {
-          setShopProfile((prev) => ({ ...prev, logo: cleanLogo }));
-        }
       }
+
       if (remoteStoreProfile.storeName && remoteStoreProfile.storeName.trim()) {
         const nextName = remoteStoreProfile.storeName.trim();
-        setShopProfile((prev) => ({ ...prev, name: nextName }));
         setUiConfig((prev) => ({
           ...prev,
           theme: { ...prev.theme, storeTitle: nextName }
         }));
       }
-      if (remoteStoreProfile.location && remoteStoreProfile.location.trim()) {
-        const nextLoc = remoteStoreProfile.location.trim();
-        setShopProfile((prev) => ({ ...prev, address: nextLoc }));
-      }
-      if (remoteStoreProfile.upiId && remoteStoreProfile.upiId.trim()) {
-        const nextUpi = remoteStoreProfile.upiId.trim();
-        setShopProfile((prev) => ({ ...prev, upiId: nextUpi }));
-      }
+
+      setShopProfile((prev) => ({
+        ...prev,
+        ...(cleanLogo ? { logo: cleanLogo } : {}),
+        ...(remoteStoreProfile.storeName && remoteStoreProfile.storeName.trim()
+          ? { name: remoteStoreProfile.storeName.trim() }
+          : {}),
+        ...(remoteStoreProfile.location !== undefined
+          ? { address: (remoteStoreProfile.location || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.upiId !== undefined
+          ? { upiId: (remoteStoreProfile.upiId || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.bankName !== undefined
+          ? { bankName: (remoteStoreProfile.bankName || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.accountHolder !== undefined
+          ? { accountHolder: (remoteStoreProfile.accountHolder || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.accountNumber !== undefined
+          ? { accountNumber: (remoteStoreProfile.accountNumber || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.ifscCode !== undefined
+          ? { ifscCode: (remoteStoreProfile.ifscCode || '').trim().toUpperCase() }
+          : {}),
+        ...(remoteStoreProfile.branchName !== undefined
+          ? { branchName: (remoteStoreProfile.branchName || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.qrCodeUrl !== undefined
+          ? {
+              qrCodeUrl:
+                remoteStoreProfile.qrCodeUrl && remoteStoreProfile.qrCodeUrl.trim() !== ''
+                  ? remoteStoreProfile.qrCodeUrl.trim()
+                  : null
+            }
+          : {}),
+        ...(remoteStoreProfile.signatureUrl !== undefined
+          ? {
+              signatureUrl:
+                remoteStoreProfile.signatureUrl && remoteStoreProfile.signatureUrl.trim() !== ''
+                  ? remoteStoreProfile.signatureUrl.trim()
+                  : null
+            }
+          : {}),
+        ...(remoteStoreProfile.roleTitle !== undefined
+          ? { roleTitle: (remoteStoreProfile.roleTitle || '').trim() }
+          : {}),
+        ...(remoteStoreProfile.supervisorName !== undefined
+          ? { supervisorName: (remoteStoreProfile.supervisorName || '').trim() }
+          : {}),
+        ...((remoteStoreProfile.storeGstin !== undefined || remoteStoreProfile.gstin !== undefined)
+          ? {
+              gstin: (
+                remoteStoreProfile.storeGstin ??
+                remoteStoreProfile.gstin ??
+                ''
+              )
+                .trim()
+                .toUpperCase()
+            }
+          : {})
+      }));
+
       if (remoteStoreProfile.festivalConfigJson) {
         const updatedStudio = festivalPreferenceStore.applyRemoteJson(
           remoteStoreProfile.festivalConfigJson,
@@ -2369,8 +2425,54 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Settings
   const updateShopProfile = (profile: Partial<ShopProfile>) => {
-    setShopProfile((prev) => ({ ...prev, ...profile }));
-    showToast('Shop profile saved');
+    const nextProfile: ShopProfile = { ...shopProfile, ...profile };
+    setShopProfile(nextProfile);
+    if (nextProfile.name && nextProfile.name.trim()) {
+      setUiConfig((prev) => ({
+        ...prev,
+        theme: { ...prev.theme, storeTitle: nextProfile.name.trim() }
+      }));
+    }
+
+    const patch: Partial<RemoteStoreProfile> = {
+      ...(profile.name !== undefined ? { storeName: (profile.name || '').trim() } : {}),
+      ...(profile.address !== undefined ? { location: (profile.address || '').trim() } : {}),
+      ...(profile.upiId !== undefined ? { upiId: (profile.upiId || '').trim() } : {}),
+      ...(profile.bankName !== undefined ? { bankName: (profile.bankName || '').trim() } : {}),
+      ...(profile.accountHolder !== undefined
+        ? { accountHolder: (profile.accountHolder || '').trim() }
+        : {}),
+      ...(profile.accountNumber !== undefined
+        ? { accountNumber: (profile.accountNumber || '').trim() }
+        : {}),
+      ...(profile.ifscCode !== undefined
+        ? { ifscCode: (profile.ifscCode || '').trim().toUpperCase() }
+        : {}),
+      ...(profile.branchName !== undefined
+        ? { branchName: (profile.branchName || '').trim() }
+        : {}),
+      ...(profile.qrCodeUrl !== undefined ? { qrCodeUrl: profile.qrCodeUrl || '' } : {}),
+      ...(profile.signatureUrl !== undefined ? { signatureUrl: profile.signatureUrl || '' } : {}),
+      ...(profile.roleTitle !== undefined ? { roleTitle: (profile.roleTitle || '').trim() } : {}),
+      ...(profile.supervisorName !== undefined
+        ? { supervisorName: (profile.supervisorName || '').trim() }
+        : {}),
+      ...(profile.gstin !== undefined
+        ? { storeGstin: (profile.gstin || '').trim().toUpperCase() }
+        : {}),
+      updatedAt: Date.now()
+    };
+
+    void (async () => {
+      try {
+        await supabaseService.saveStoreProfile(patch);
+        showToast('Shop profile & account details synced!');
+      } catch (err) {
+        console.error('Failed syncing store profile to Supabase:', err);
+        enqueueRetry('saveStoreProfile', patch);
+        showToast('Saved locally — cloud sync failed & queued for retry');
+      }
+    })();
   };
 
   const updateUiConfig = (cfg: Partial<DynamicUiConfig>) => {

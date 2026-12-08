@@ -161,21 +161,27 @@ const MainAppContent: React.FC = () => {
         }
       `}</style>
       {/* Top Navigation Bar */}
-      <Navbar
-        currentTab={currentTab}
-        onSelectTab={(tab) => {
-          setShowBillFlow(false);
-          setLowStockFilterActive(false);
-          setCurrentTab(tab);
-        }}
-        onOpenNewItem={handleOpenNewItem}
-        onOpenQuickBill={() => setShowBillFlow(true)}
-        onOpenCalculator={() => setShowCalculator(true)}
-        onOpenConverter={() => setShowConverter(true)}
-      />
+      <div className={printDoc ? 'print:hidden' : undefined}>
+        <Navbar
+          currentTab={currentTab}
+          onSelectTab={(tab) => {
+            setShowBillFlow(false);
+            setLowStockFilterActive(false);
+            setCurrentTab(tab);
+          }}
+          onOpenNewItem={handleOpenNewItem}
+          onOpenQuickBill={() => setShowBillFlow(true)}
+          onOpenCalculator={() => setShowCalculator(true)}
+          onOpenConverter={() => setShowConverter(true)}
+        />
+      </div>
 
       {/* Main View Port */}
-      <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-6 overflow-x-hidden">
+      <main
+        className={`flex-1 max-w-7xl w-full mx-auto p-3 sm:p-6 overflow-x-hidden ${
+          printDoc ? 'print:hidden' : ''
+        }`}
+      >
         <TabErrorBoundary
           resetKey={`${currentTab}_${showBillFlow}`}
           onReset={() => setShowBillFlow(false)}
@@ -223,7 +229,7 @@ const MainAppContent: React.FC = () => {
 
       {/* Toast Notification Popup */}
       {toastMessage && (
-        <div className="fixed bottom-20 md:bottom-8 left-1/2 -translate-x-1/2 z-50 bg-slate-900/90 backdrop-blur-md text-white px-5 py-2.5 rounded-2xl shadow-xl border border-slate-700 text-xs font-semibold animate-in fade-in slide-in-from-bottom-3 duration-200 flex items-center gap-2">
+        <div className="print:hidden fixed bottom-20 md:bottom-8 left-1/2 -translate-x-1/2 z-50 bg-slate-900/90 backdrop-blur-md text-white px-5 py-2.5 rounded-2xl shadow-xl border border-slate-700 text-xs font-semibold animate-in fade-in slide-in-from-bottom-3 duration-200 flex items-center gap-2">
           <span>{toastMessage}</span>
         </div>
       )}

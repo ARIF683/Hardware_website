@@ -68,8 +68,13 @@ export const SettingsScreen: React.FC = () => {
     refreshFromSupabase
   } = useStock();
 
-  // Profile local form
+  // Profile local form (stays synced whenever Supabase store profile updates)
   const [profileForm, setProfileForm] = useState<ShopProfile>(shopProfile);
+  useEffect(() => {
+    setProfileForm(shopProfile);
+  }, [shopProfile]);
+  const [isUploadingQr, setIsUploadingQr] = useState(false);
+  const [isUploadingSignature, setIsUploadingSignature] = useState(false);
 
   // Account & Studio modals
   const [showAnnouncementStudio, setShowAnnouncementStudio] = useState(false);
@@ -117,6 +122,29 @@ export const SettingsScreen: React.FC = () => {
   const handleProfileSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     updateShopProfile(profileForm);
+  };
+
+  const handleUploadProfileAsset = async (
+    kind: 'qr' | 'signature',
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (kind === 'qr') setIsUploadingQr(true);
+    else setIsUploadingSignature(true);
+    try {
+      const url = await supabaseService.uploadImageToCloudinary(file);
+      const patch = kind === 'qr' ? { qrCodeUrl: url } : { signatureUrl: url };
+      setProfileForm((prev) => ({ ...prev, ...patch }));
+      updateShopProfile(patch);
+    } catch (err: any) {
+      console.error(`Failed uploading ${kind} asset:`, err);
+      showToast(err?.message || 'Image upload failed, please retry');
+    } finally {
+      if (kind === 'qr') setIsUploadingQr(false);
+      else setIsUploadingSignature(false);
+      if (e.target) e.target.value = '';
+    }
   };
 
   const handleExport = () => {
@@ -455,13 +483,197 @@ export const SettingsScreen: React.FC = () => {
             </div>
           </div>
 
+          {/* Bank Account Details (Synced with Android App) */}
+          <div className="pt-3 border-t border-slate-100 space-y-3">
+            <span className="block font-bold text-slate-600 uppercase tracking-wider text-[11px]">
+              Bank Account Details (Printed on Invoices & Synced with App)
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Bank Name
+                </label>
+                <input
+                  type="text"
+                  value={profileForm.bankName || ''}
+                  onChange={(e) => setProfileForm({ ...profileForm, bankName: e.target.value })}
+                  placeholder="e.g. State Bank of India"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Account Holder Name
+                </label>
+                <input
+                  type="text"
+                  value={profileForm.accountHolder || ''}
+                  onChange={(e) =>
+                    setProfileForm({ ...profileForm, accountHolder: e.target.value })
+                  }
+                  placeholder="S.A.HARDWARE"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Account Number
+                </label>
+                <input
+                  type="text"
+                  value={profileForm.accountNumber || ''}
+                  onChange={(e) =>
+                    setProfileForm({ ...profileForm, accountNumber: e.target.value })
+                  }
+                  placeholder="XXXXXXXXXXXX"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    IFSC Code
+                  </label>
+                  <input
+                    type="text"
+                    value={profileForm.ifscCode || ''}
+                    onChange={(e) =>
+                      setProfileForm({
+                        ...profileForm,
+                        ifscCode: e.target.value.toUpperCase()
+                      })
+                    }
+                    placeholder="SBIN0000001"
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono uppercase focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    Branch
+                  </label>
+                  <input
+                    type="text"
+                    value={profileForm.branchName || ''}
+                    onChange={(e) =>
+                      setProfileForm({ ...profileForm, branchName: e.target.value })
+                    }
+                    placeholder="Main Branch"
+                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Synced Payment QR Code & Authorized Signature */}
+          <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-14 h-14 rounded-lg bg-white border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+                  {profileForm.qrCodeUrl ? (
+                    <img
+                      src={profileForm.qrCodeUrl}
+                      alt="Payment QR"
+                      className="w-full h-full object-contain p-0.5"
+                    />
+                  ) : (
+                    <span className="text-[10px] font-bold text-slate-400">No QR</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="font-bold text-slate-800">Payment QR Code</p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {profileForm.qrCodeUrl ? 'Synced from database' : 'Upload UPI QR image'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 font-bold text-slate-700 cursor-pointer flex items-center gap-1">
+                  {isUploadingQr && <Loader2 className="w-3 h-3 animate-spin" />}
+                  <span>{profileForm.qrCodeUrl ? 'Change' : 'Upload'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={isUploadingQr}
+                    onChange={(e) => handleUploadProfileAsset('qr', e)}
+                    className="hidden"
+                  />
+                </label>
+                {profileForm.qrCodeUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileForm((prev) => ({ ...prev, qrCodeUrl: null }));
+                      updateShopProfile({ qrCodeUrl: '' });
+                    }}
+                    className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"
+                    title="Remove QR Code"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-20 h-14 rounded-lg bg-white border border-slate-200 flex items-center justify-center overflow-hidden shrink-0">
+                  {profileForm.signatureUrl ? (
+                    <img
+                      src={profileForm.signatureUrl}
+                      alt="Authorized Signature"
+                      className="max-h-full max-w-full object-contain p-1"
+                    />
+                  ) : (
+                    <span className="text-[10px] font-bold text-slate-400">No Sign</span>
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="font-bold text-slate-800">Authorized Signature</p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {profileForm.signatureUrl ? 'Synced from database' : 'Upload signature stamp'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <label className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 font-bold text-slate-700 cursor-pointer flex items-center gap-1">
+                  {isUploadingSignature && <Loader2 className="w-3 h-3 animate-spin" />}
+                  <span>{profileForm.signatureUrl ? 'Change' : 'Upload'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={isUploadingSignature}
+                    onChange={(e) => handleUploadProfileAsset('signature', e)}
+                    className="hidden"
+                  />
+                </label>
+                {profileForm.signatureUrl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileForm((prev) => ({ ...prev, signatureUrl: null }));
+                      updateShopProfile({ signatureUrl: '' });
+                    }}
+                    className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"
+                    title="Remove Signature"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
           <div className="pt-2 flex justify-end">
             <button
               type="submit"
               className="inline-flex items-center gap-1.5 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl shadow-xs transition-colors"
             >
               <Save className="w-4 h-4" />
-              <span>Save Store Details</span>
+              <span>Save & Sync Store Details</span>
             </button>
           </div>
         </form>

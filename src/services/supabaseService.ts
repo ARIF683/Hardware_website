@@ -135,6 +135,7 @@ export const StoreProfileSyncCodec = {
   parseFromObject(first: any): RemoteStoreProfile | null {
     if (!first || typeof first !== 'object') return null;
     const logo = optPresentString(first, 'logoUrl') ?? optPresentString(first, 'avatarUrl');
+    const gstinVal = optPresentString(first, 'storeGstin') ?? optPresentString(first, 'gstin');
     return {
       bannerUrl: optPresentString(first, 'bannerUrl'),
       logoUrl: logo,
@@ -152,6 +153,10 @@ export const StoreProfileSyncCodec = {
       qrCodeUrl: optPresentString(first, 'qrCodeUrl'),
       festivalConfigJson: optPresentString(first, 'festivalConfigJson'),
       userRolesJson: optPresentString(first, 'userRolesJson'),
+      storeGstMode: optPresentString(first, 'storeGstMode'),
+      storeGstin: gstinVal,
+      storeStateCode: optPresentString(first, 'storeStateCode'),
+      gstin: gstinVal,
       updatedAt: Number(first.updatedAt || 0),
     };
   },
@@ -176,7 +181,19 @@ export const StoreProfileSyncCodec = {
     return this.parseFromObject(first);
   },
 
-  toJsonObject(profile: RemoteStoreProfile): Record<string, any> {
+  parseFromStoreProfileRow(row: any): RemoteStoreProfile | null {
+    if (!row || typeof row !== 'object') return null;
+    const rawProfile = row.profile_json ?? row.profileJson;
+    const parsed = this.parseFromLines(rawProfile);
+    if (!parsed) return null;
+    const rowUpdatedAt = Number(row.updated_at || row.updatedAt || 0);
+    if (parsed.updatedAt <= 0 && rowUpdatedAt > 0) {
+      return { ...parsed, updatedAt: rowUpdatedAt };
+    }
+    return parsed;
+  },
+
+  toJsonObject(profile: RemoteStoreProfile, includeUserRoles = true): Record<string, any> {
     const out: Record<string, any> = {};
     if (profile.bannerUrl !== undefined && profile.bannerUrl !== null) out.bannerUrl = profile.bannerUrl;
     if (profile.logoUrl !== undefined && profile.logoUrl !== null) {
@@ -206,11 +223,39 @@ export const StoreProfileSyncCodec = {
     if (profile.festivalConfigJson !== undefined && profile.festivalConfigJson !== null) {
       out.festivalConfigJson = profile.festivalConfigJson;
     }
-    if (profile.userRolesJson !== undefined && profile.userRolesJson !== null) {
+    const resolvedGstin =
+      profile.storeGstin !== undefined ? profile.storeGstin : profile.gstin;
+    if (resolvedGstin !== undefined && resolvedGstin !== null) {
+      out.storeGstin = resolvedGstin;
+    }
+    if (profile.storeGstMode !== undefined && profile.storeGstMode !== null) {
+      out.storeGstMode = profile.storeGstMode;
+    }
+    if (profile.storeStateCode !== undefined && profile.storeStateCode !== null) {
+      out.storeStateCode = profile.storeStateCode;
+    }
+    if (includeUserRoles && profile.userRolesJson !== undefined && profile.userRolesJson !== null) {
       out.userRolesJson = profile.userRolesJson;
     }
     out.updatedAt = profile.updatedAt > 0 ? profile.updatedAt : Date.now();
     return out;
+  },
+
+  toStoreProfilePayload(
+    profile: RemoteStoreProfile,
+    rowId = PROFILE_CLIENT_ID,
+    teamId?: string | null
+  ) {
+    const profileObj = this.toJsonObject(profile, false);
+    const payload: Record<string, any> = {
+      id: rowId || PROFILE_CLIENT_ID,
+      profile_json: JSON.stringify(profileObj),
+      updated_at: profileObj.updatedAt,
+    };
+    if (teamId && teamId.trim()) {
+      payload.team_id = teamId.trim();
+    }
+    return payload;
   },
 
   toPurchasesPayload(profile: RemoteStoreProfile, billDate = new Date().toISOString().slice(0, 10)) {
@@ -226,6 +271,11 @@ export const StoreProfileSyncCodec = {
 
   merge(base: RemoteStoreProfile | null | undefined, override: RemoteStoreProfile): RemoteStoreProfile {
     if (!base) return override;
+    const baseUpdated = Number(base.updatedAt || 0);
+    const overUpdated = Number(override.updatedAt || 0);
+    const gstinOverride =
+      override.storeGstin !== undefined ? override.storeGstin : override.gstin;
+    const gstinBase = base.storeGstin !== undefined ? base.storeGstin : base.gstin;
     return {
       bannerUrl: override.bannerUrl !== undefined ? override.bannerUrl : base.bannerUrl,
       logoUrl: override.logoUrl !== undefined ? override.logoUrl : base.logoUrl,
@@ -250,7 +300,12 @@ export const StoreProfileSyncCodec = {
           : base.festivalConfigJson,
       userRolesJson:
         override.userRolesJson !== undefined ? override.userRolesJson : base.userRolesJson,
-      updatedAt: Math.max(Number(base.updatedAt || 0), Number(override.updatedAt || 0)) || Date.now(),
+      storeGstMode: override.storeGstMode !== undefined ? override.storeGstMode : base.storeGstMode,
+      storeGstin: gstinOverride !== undefined ? gstinOverride : gstinBase,
+      storeStateCode:
+        override.storeStateCode !== undefined ? override.storeStateCode : base.storeStateCode,
+      gstin: gstinOverride !== undefined ? gstinOverride : gstinBase,
+      updatedAt: Math.max(baseUpdated, overUpdated) || Date.now(),
     };
   },
 };
@@ -270,6 +325,8 @@ class SupabaseService {
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
   private currentListener: any = null;
   private isExplicitlyClosed = false;
+  private activeStoreProfileId = PROFILE_CLIENT_ID;
+  private activeStoreProfileTeamId: string | null = null;
   private accessTokenProvider: (() => string) | null = null;
   private refreshSessionHandler: (() => Promise<boolean>) | null = null;
   private onAuthExpiredHandler: ((reason?: string) => void) | null = null;
@@ -468,6 +525,7 @@ class SupabaseService {
         const joinToken = this.getActiveBearer() || token;
         const tables = [
           'items',
+          'store_profile',
           'purchases',
           'daily_cashflow',
           'quotations',
@@ -551,22 +609,25 @@ class SupabaseService {
           const effectiveRecord = record || (oldRecord ? { id: oldRecord.id } : null);
           const effectiveId = effectiveRecord?.id || oldRecord?.id;
 
-          if (table === 'purchases' || topic.includes('purchases')) {
-            const clientId = effectiveRecord?.client_id || oldRecord?.client_id;
-            const supplier = effectiveRecord?.supplier || oldRecord?.supplier;
-            if (clientId === PROFILE_CLIENT_ID || supplier === PROFILE_SUPPLIER) {
-              // SECURITY: Never apply pushed WS payload for store profile — always re-fetch via authenticated REST
-              if (listener && typeof listener.onStoreProfileChanged === 'function') {
-                void this.fetchStoreProfile()
-                  .then((freshProfile) => {
-                    if (freshProfile && typeof listener.onStoreProfileChanged === 'function') {
-                      listener.onStoreProfileChanged(freshProfile);
-                    }
-                  })
-                  .catch((err) => {
-                    console.warn('Failed re-fetching store profile after realtime trigger:', err);
-                  });
-              }
+          const isStoreProfileChange =
+            table === 'store_profile' ||
+            topic.includes('store_profile') ||
+            ((table === 'purchases' || topic.includes('purchases')) &&
+              ((effectiveRecord?.client_id || oldRecord?.client_id) === PROFILE_CLIENT_ID ||
+                (effectiveRecord?.supplier || oldRecord?.supplier) === PROFILE_SUPPLIER));
+
+          if (isStoreProfileChange) {
+            // SECURITY: Never apply pushed WS payload for store profile — always re-fetch via authenticated REST
+            if (listener && typeof listener.onStoreProfileChanged === 'function') {
+              void this.fetchStoreProfile()
+                .then((freshProfile) => {
+                  if (freshProfile && typeof listener.onStoreProfileChanged === 'function') {
+                    listener.onStoreProfileChanged(freshProfile);
+                  }
+                })
+                .catch((err) => {
+                  console.warn('Failed re-fetching store profile after realtime trigger:', err);
+                });
             }
           }
 
@@ -638,24 +699,59 @@ class SupabaseService {
     }
   }
 
-  // --- Store Profile Sync (Banner, Avatar, Festival Studio & User Roles) ---
+  // --- Store Profile & Banking Sync (store_profile table + legacy purchases fallback) ---
   public async fetchStoreProfile(): Promise<RemoteStoreProfile | null> {
+    let primaryProfile: RemoteStoreProfile | null = null;
+    try {
+      const resp = await this.authorizedFetch(
+        `${this.getCleanUrl()}/rest/v1/store_profile?select=*&order=updated_at.desc&limit=5`,
+        { method: 'GET' },
+        false
+      );
+      if (resp.ok) {
+        const rows = await resp.json();
+        if (Array.isArray(rows) && rows.length > 0) {
+          // Prefer exact PROFILE_CLIENT_ID row if present alongside team rows, else latest row
+          const preferred =
+            rows.find((r: any) => r?.id === this.activeStoreProfileId) ||
+            rows.find((r: any) => r?.id === PROFILE_CLIENT_ID) ||
+            rows[0];
+          if (preferred?.id) {
+            this.activeStoreProfileId = String(preferred.id);
+          }
+          if (preferred?.team_id) {
+            this.activeStoreProfileTeamId = String(preferred.team_id);
+          }
+          primaryProfile = StoreProfileSyncCodec.parseFromStoreProfileRow(preferred);
+        }
+      }
+    } catch (e) {
+      console.warn('Notice: store_profile fetch skipped:', e);
+    }
+
+    let legacyProfile: RemoteStoreProfile | null = null;
     try {
       const resp = await this.authorizedFetch(
         `${this.getCleanUrl()}/rest/v1/purchases?client_id=eq.${PROFILE_CLIENT_ID}&limit=1`,
         { method: 'GET' },
         false
       );
-      if (!resp.ok) return null;
-      const list = await resp.json();
-      if (Array.isArray(list) && list.length > 0) {
-        return StoreProfileSyncCodec.parseFromLines(list[0]?.lines);
+      if (resp.ok) {
+        const list = await resp.json();
+        if (Array.isArray(list) && list.length > 0) {
+          legacyProfile = StoreProfileSyncCodec.parseFromLines(list[0]?.lines);
+        }
       }
-      return null;
     } catch (e) {
-      console.warn('Notice: Store profile fetch skipped:', e);
-      return null;
+      console.warn('Notice: legacy purchases profile fetch skipped:', e);
     }
+
+    if (primaryProfile && legacyProfile) {
+      return Number(primaryProfile.updatedAt || 0) >= Number(legacyProfile.updatedAt || 0)
+        ? StoreProfileSyncCodec.merge(legacyProfile, primaryProfile)
+        : StoreProfileSyncCodec.merge(primaryProfile, legacyProfile);
+    }
+    return primaryProfile || legacyProfile;
   }
 
   public async saveStoreProfile(
@@ -676,19 +772,43 @@ class SupabaseService {
 
     const existing = await this.fetchStoreProfile();
     const merged = StoreProfileSyncCodec.merge(existing, patch);
-    const payload = StoreProfileSyncCodec.toPurchasesPayload(merged);
 
+    // Primary write: Android-compatible `store_profile` table
+    const storePayload = StoreProfileSyncCodec.toStoreProfilePayload(
+      merged,
+      this.activeStoreProfileId,
+      this.activeStoreProfileTeamId
+    );
     const resp = await this.authorizedFetch(
-      `${this.getCleanUrl()}/rest/v1/purchases?on_conflict=client_id`,
+      `${this.getCleanUrl()}/rest/v1/store_profile?on_conflict=id`,
       {
         method: 'POST',
         headers: {
           Prefer: 'resolution=merge-duplicates,return=representation',
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(storePayload),
       },
       true
     );
+
+    if (resp.status === 404) {
+      // Legacy fallback ONLY if store_profile table does not exist
+      const legacyPayload = StoreProfileSyncCodec.toPurchasesPayload(merged);
+      const legacyResp = await this.authorizedFetch(
+        `${this.getCleanUrl()}/rest/v1/purchases?on_conflict=client_id`,
+        {
+          method: 'POST',
+          headers: {
+            Prefer: 'resolution=merge-duplicates,return=representation',
+          },
+          body: JSON.stringify(legacyPayload),
+        },
+        true
+      );
+      await this.assertOk(legacyResp, 'Save store profile');
+      return true;
+    }
+
     await this.assertOk(resp, 'Save store profile');
     return true;
   }

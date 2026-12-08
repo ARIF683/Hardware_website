@@ -14,8 +14,17 @@
 }
 
 @media print {
-  body {
+  @page {
+    size: auto;
+    margin: 8mm;
+  }
+  html, body {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
     background: white !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
   }
   header, nav, button {
     display: none !important;

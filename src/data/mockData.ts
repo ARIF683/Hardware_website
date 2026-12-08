@@ -8,7 +8,16 @@ export const initialShopProfile: ShopProfile = {
   gstin: "",
   upiId: "",
   currency: "₹",
-  logo: "/logos/ic_stock_logo.png"
+  logo: "/logos/ic_stock_logo.png",
+  bankName: "",
+  accountHolder: "",
+  accountNumber: "",
+  ifscCode: "",
+  branchName: "",
+  qrCodeUrl: null,
+  signatureUrl: null,
+  roleTitle: "",
+  supervisorName: ""
 };
 
 export const initialUiConfig: DynamicUiConfig = {
