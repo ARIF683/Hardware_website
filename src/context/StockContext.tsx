@@ -158,6 +158,7 @@ interface StockContextType {
 
   // Cashflow Actions
   addCashflowRecord: (record: Omit<DailyCashflowRecord, 'id' | 'createdAt'>) => void;
+  updateCashflowRecord: (record: DailyCashflowRecord) => void;
   deleteCashflowRecord: (id: string) => void;
 
   // Settings & Management
@@ -866,7 +867,7 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 : '';
 
             const mapped: DailyCashflowRecord = {
-              id: String(record.client_id || record.id),
+              id: String(record.id || record.client_id),
               date: String(
                 record.bill_date ||
                   record.date ||
@@ -891,7 +892,7 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         } else if (type === 'DELETE') {
           if (record && (record.id || record.client_id)) {
-            const recId = String(record.client_id || record.id);
+            const recId = String(record.id || record.client_id);
             setDailyCashflows((prev) => prev.filter((c) => c.id !== recId));
           }
         }
@@ -2415,6 +2416,28 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     })();
   };
 
+  const updateCashflowRecord = (recordData: DailyCashflowRecord) => {
+    const cleanAmount = fromPaise(toPaise(recordData.amount));
+    const updatedRecord: DailyCashflowRecord = {
+      ...recordData,
+      amount: cleanAmount,
+    };
+    setDailyCashflows((prev) =>
+      prev.map((cf) => (cf.id === updatedRecord.id ? updatedRecord : cf))
+    );
+
+    void (async () => {
+      try {
+        await supabaseService.upsertCashflow(updatedRecord);
+        showToast(`Updated ${updatedRecord.type}: ₹${updatedRecord.amount.toFixed(2)}`);
+      } catch (err) {
+        console.error('Failed updating cashflow record:', err);
+        enqueueRetry('upsertCashflow', updatedRecord);
+        showToast('Updated locally — cloud sync failed & queued for retry');
+      }
+    })();
+  };
+
   const deleteCashflowRecord = (id: string) => {
     setDailyCashflows((prev) => prev.filter((cf) => cf.id !== id));
     void (async () => {
@@ -2666,6 +2689,7 @@ export const StockProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addLedgerEntry,
         deleteLedgerEntry,
         addCashflowRecord,
+        updateCashflowRecord,
         deleteCashflowRecord,
         updateShopProfile,
         updateUiConfig,

@@ -14,6 +14,7 @@
   "include": [
     "src/types/index.ts",
     "src/utils/jwt.ts",
+    "src/utils/cashflowMetaCodec.ts",
     "src/utils/unitConversion.ts",
     "src/utils/formatters.ts",
     "src/utils/colorMachineParser.ts",

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   TrendingUp,
   TrendingDown,
@@ -7,22 +7,23 @@ import {
   Plus,
   ArrowUpRight,
   ArrowDownLeft,
-  DollarSign,
   ChevronLeft,
   ChevronRight,
   PieChart,
   Trash2,
   X,
-  CreditCard,
-  Banknote,
-  Smartphone,
-  Building2,
-  CheckCircle,
-  FileSpreadsheet
+  Camera,
+  Image as ImageIcon,
+  Pencil,
+  Loader2,
+  Eye,
+  ExternalLink
 } from 'lucide-react';
 import { useStock } from '../context/StockContext';
-import { DailyCashflowRecord, TransactionRecord } from '../types';
-import { formatRupees, formatDateTime, formatDate } from '../utils/formatters';
+import { DailyCashflowRecord } from '../types';
+import { formatRupees, formatDateTime } from '../utils/formatters';
+import { supabaseService } from '../services/supabaseService';
+import { parseCashflowNoteMeta, encodeCashflowNoteMeta } from '../utils/cashflowMetaCodec';
 
 const EXPENSE_CATEGORIES = [
   'Transport/Freight',
@@ -55,8 +56,9 @@ export const TransactionsScreen: React.FC = () => {
     dailyCashflows,
     transactions,
     addCashflowRecord,
+    updateCashflowRecord,
     deleteCashflowRecord,
-    isAdmin
+    showToast
   } = useStock();
 
   const [activeTab, setActiveTab] = useState<0 | 1>(0); // 0 = Cashflow P&L, 1 = Stock Logs
@@ -66,12 +68,21 @@ export const TransactionsScreen: React.FC = () => {
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string | null>(null);
   const [cashflowSearch, setCashflowSearch] = useState('');
   const [showAddCashflowModal, setShowAddCashflowModal] = useState(false);
+  const [editingCashflow, setEditingCashflow] = useState<DailyCashflowRecord | null>(null);
   const [cashflowAddType, setCashflowAddType] = useState<'SALE' | 'EXPENSE'>('SALE');
   const [cfCategory, setCfCategory] = useState(SALE_CATEGORIES[0]);
   const [cfAmount, setCfAmount] = useState('');
   const [cfPaymentMode, setCfPaymentMode] = useState<'Cash' | 'UPI' | 'Card' | 'Bank' | 'Credit'>('Cash');
   const [cfNote, setCfNote] = useState('');
+  const [cfBillPhotoUrl, setCfBillPhotoUrl] = useState('');
   const [cfDate, setCfDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [isUploadingBillPhoto, setIsUploadingBillPhoto] = useState(false);
+  const [billUploadError, setBillUploadError] = useState('');
+  const [billViewerRecord, setBillViewerRecord] = useState<DailyCashflowRecord | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
   // Month selector
   const [currentDate, setCurrentDate] = useState(() => new Date());
@@ -147,14 +158,19 @@ export const TransactionsScreen: React.FC = () => {
 
   // Filtered Cashflows
   const filteredCashflows = useMemo(() => {
+    const q = cashflowSearch.trim().toLowerCase();
     return monthlyRecords.filter((cf) => {
       const matchesType = filterType === 'ALL' || cf.type === filterType;
       const matchesCategory =
         selectedCategoryFilter === null || cf.category === selectedCategoryFilter;
+      if (!q) return matchesType && matchesCategory;
+      const noteMeta = parseCashflowNoteMeta(cf.note);
       const matchesSearch =
-        cf.category.toLowerCase().includes(cashflowSearch.toLowerCase()) ||
-        cf.note.toLowerCase().includes(cashflowSearch.toLowerCase()) ||
-        cf.paymentMode.toLowerCase().includes(cashflowSearch.toLowerCase());
+        cf.category.toLowerCase().includes(q) ||
+        noteMeta.cleanNote.toLowerCase().includes(q) ||
+        cf.paymentMode.toLowerCase().includes(q) ||
+        String(cf.amount).includes(q) ||
+        (Boolean(noteMeta.billPhotoUrl) && ('bill'.includes(q) || 'photo'.includes(q)));
       return matchesType && matchesCategory && matchesSearch;
     });
   }, [monthlyRecords, filterType, selectedCategoryFilter, cashflowSearch]);
@@ -181,22 +197,91 @@ export const TransactionsScreen: React.FC = () => {
     });
   }, [transactions, stockActionFilter, stockSearch]);
 
-  const handleAddCashflow = (e: React.FormEvent) => {
+  const openAddCashflowModal = (type: 'SALE' | 'EXPENSE') => {
+    setEditingCashflow(null);
+    setCashflowAddType(type);
+    setCfCategory(type === 'SALE' ? SALE_CATEGORIES[0] : EXPENSE_CATEGORIES[0]);
+    setCfAmount('');
+    setCfPaymentMode('Cash');
+    setCfNote('');
+    setCfBillPhotoUrl('');
+    setCfDate(new Date().toISOString().split('T')[0]);
+    setBillUploadError('');
+    setShowAddCashflowModal(true);
+  };
+
+  const openEditCashflowModal = (record: DailyCashflowRecord) => {
+    const meta = parseCashflowNoteMeta(record.note);
+    setEditingCashflow(record);
+    setCashflowAddType(record.type);
+    setCfCategory(
+      record.category || (record.type === 'SALE' ? SALE_CATEGORIES[0] : EXPENSE_CATEGORIES[0])
+    );
+    setCfAmount(String(record.amount || ''));
+    setCfPaymentMode(record.paymentMode || 'Cash');
+    setCfNote(meta.cleanNote);
+    setCfBillPhotoUrl(meta.billPhotoUrl);
+    setCfDate(record.date || new Date().toISOString().split('T')[0]);
+    setBillUploadError('');
+    setShowAddCashflowModal(true);
+  };
+
+  const handleBillPhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBillUploadError('');
+    setIsUploadingBillPhoto(true);
+    try {
+      const uploadedUrl = await supabaseService.uploadImageToCloudinary(file);
+      setCfBillPhotoUrl(uploadedUrl);
+      showToast('Bill photo uploaded! Save entry to sync.');
+    } catch (err: any) {
+      const msg = err?.message || 'Bill photo upload failed, please retry.';
+      setBillUploadError(msg);
+      showToast(msg);
+    } finally {
+      setIsUploadingBillPhoto(false);
+    }
+  };
+
+  const handleSaveCashflow = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUploadingBillPhoto) return;
     const amt = parseFloat(cfAmount);
     if (!amt || amt <= 0) return;
 
-    addCashflowRecord({
-      date: cfDate,
-      type: cashflowAddType,
-      category: cfCategory,
-      amount: amt,
-      paymentMode: cfPaymentMode,
-      note: cfNote.trim()
+    const encodedNote = encodeCashflowNoteMeta({
+      cleanNote: cfNote.trim(),
+      billPhotoUrl: cfBillPhotoUrl.trim(),
     });
 
+    if (editingCashflow) {
+      updateCashflowRecord({
+        ...editingCashflow,
+        date: cfDate,
+        type: cashflowAddType,
+        category: cfCategory,
+        amount: amt,
+        paymentMode: cfPaymentMode,
+        note: encodedNote,
+      });
+    } else {
+      addCashflowRecord({
+        date: cfDate,
+        type: cashflowAddType,
+        category: cfCategory,
+        amount: amt,
+        paymentMode: cfPaymentMode,
+        note: encodedNote,
+      });
+    }
+
+    setEditingCashflow(null);
     setCfAmount('');
     setCfNote('');
+    setCfBillPhotoUrl('');
+    setBillUploadError('');
     setShowAddCashflowModal(false);
   };
 
@@ -313,11 +398,7 @@ export const TransactionsScreen: React.FC = () => {
           {/* Quick Action Buttons: Big Green + Add Sale and Big Red - Add Expense */}
           <div className="grid grid-cols-2 gap-3">
             <button
-              onClick={() => {
-                setCashflowAddType('SALE');
-                setCfCategory(SALE_CATEGORIES[0]);
-                setShowAddCashflowModal(true);
-              }}
+              onClick={() => openAddCashflowModal('SALE')}
               className="py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-bold text-sm rounded-2xl shadow-sm flex items-center justify-center gap-2 transition-all"
             >
               <Plus className="w-5 h-5" />
@@ -325,11 +406,7 @@ export const TransactionsScreen: React.FC = () => {
             </button>
 
             <button
-              onClick={() => {
-                setCashflowAddType('EXPENSE');
-                setCfCategory(EXPENSE_CATEGORIES[0]);
-                setShowAddCashflowModal(true);
-              }}
+              onClick={() => openAddCashflowModal('EXPENSE')}
               className="py-3.5 px-4 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white font-bold text-sm rounded-2xl shadow-sm flex items-center justify-center gap-2 transition-all"
             >
               <Plus className="w-5 h-5" />
@@ -455,60 +532,126 @@ export const TransactionsScreen: React.FC = () => {
                     <div className="divide-y divide-slate-100">
                       {entries.map((cf) => {
                         const isSale = cf.type === 'SALE';
+                        const noteMeta = parseCashflowNoteMeta(cf.note);
+                        const hasBillPhoto = Boolean(noteMeta.billPhotoUrl);
+
                         return (
                           <div
                             key={cf.id}
-                            className="p-3.5 sm:p-4 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 transition-colors"
+                            className="p-3.5 sm:p-4 space-y-2.5 text-xs hover:bg-slate-50/70 transition-colors"
                           >
-                            <div className="flex items-center gap-3">
-                              <div
-                                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                                  isSale
-                                    ? 'bg-emerald-100 text-emerald-700'
-                                    : 'bg-red-100 text-red-700'
-                                }`}
-                              >
-                                {isSale ? (
-                                  <ArrowDownLeft className="w-4 h-4" />
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <div
+                                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
+                                    isSale
+                                      ? 'bg-emerald-100 text-emerald-700'
+                                      : 'bg-red-100 text-red-700'
+                                  }`}
+                                >
+                                  {isSale ? (
+                                    <ArrowDownLeft className="w-4 h-4" />
+                                  ) : (
+                                    <ArrowUpRight className="w-4 h-4" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-slate-900">{cf.category}</span>
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">
+                                      {cf.paymentMode}
+                                    </span>
+                                    {hasBillPhoto && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                                        <ImageIcon className="w-3 h-3" />
+                                        Bill Photo
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 mt-0.5 break-words">
+                                    {noteMeta.cleanNote ? noteMeta.cleanNote : cf.category}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <div
+                                  className={`font-black text-sm mr-1 ${
+                                    isSale ? 'text-emerald-600' : 'text-red-600'
+                                  }`}
+                                >
+                                  {isSale ? '+' : '-'}
+                                  {formatRupees(cf.amount)}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCashflowModal(cf)}
+                                  className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
+                                  title="Edit / Attach Bill Photo"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+
+                                {confirmDeleteId === cf.id ? (
+                                  <div className="flex items-center gap-1 bg-rose-50 border border-rose-200 rounded-lg px-1.5 py-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setConfirmDeleteId(null);
+                                        deleteCashflowRecord(cf.id);
+                                      }}
+                                      className="text-[10px] font-bold text-rose-700 hover:underline px-1"
+                                    >
+                                      Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="text-[10px] font-semibold text-slate-500 px-1"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
                                 ) : (
-                                  <ArrowUpRight className="w-4 h-4" />
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(cf.id)}
+                                    className="p-1.5 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                                    title="Delete"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
                                 )}
                               </div>
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-bold text-slate-900">{cf.category}</span>
-                                  <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-600">
-                                    {cf.paymentMode}
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-slate-500 mt-0.5">
-                                  {cf.note ? cf.note : cf.category}
-                                </p>
-                              </div>
                             </div>
 
-                            <div className="flex items-center gap-3">
-                              <div
-                                className={`font-black text-sm ${
-                                  isSale ? 'text-emerald-600' : 'text-red-600'
-                                }`}
-                              >
-                                {isSale ? '+' : '-'}
-                                {formatRupees(cf.amount)}
-                              </div>
-
+                            {/* Uncropped Bill Photo Strip */}
+                            {hasBillPhoto && (
                               <button
-                                onClick={() => {
-                                  if (confirm('Delete this cashflow entry?')) {
-                                    deleteCashflowRecord(cf.id);
-                                  }
-                                }}
-                                className="p-1 text-slate-300 hover:text-red-500 rounded-lg transition-colors"
-                                title="Delete"
+                                type="button"
+                                onClick={() => setBillViewerRecord(cf)}
+                                className="w-full sm:w-auto sm:min-w-[260px] flex items-center gap-3 p-2 rounded-xl bg-slate-50 hover:bg-blue-50/50 border border-slate-200 hover:border-blue-300 transition-all text-left group"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <div className="w-16 h-12 rounded-lg bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+                                  <img
+                                    src={noteMeta.billPhotoUrl}
+                                    alt={`${isSale ? 'Sale' : 'Expense'} bill`}
+                                    className="w-full h-full object-contain"
+                                    loading="lazy"
+                                  />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-[11px] font-bold text-slate-800 group-hover:text-blue-700 flex items-center gap-1">
+                                    <Eye className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                    <span>View Attached {isSale ? 'Sale' : 'Expense'} Bill</span>
+                                  </p>
+                                  <p className="text-[10px] text-slate-500">
+                                    Tap to open full-size receipt photo
+                                  </p>
+                                </div>
                               </button>
-                            </div>
+                            )}
                           </div>
                         );
                       })}
@@ -617,30 +760,40 @@ export const TransactionsScreen: React.FC = () => {
         </div>
       )}
 
-      {/* Add Cashflow Modal (Sale / Expense) */}
+      {/* Add / Edit Cashflow Modal (Sale / Expense + Bill Photo Upload) */}
       {showAddCashflowModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95">
-            <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+          <div className="bg-white rounded-3xl w-full max-w-md max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-5 border-b border-slate-200 flex items-center justify-between shrink-0">
               <h2 className="text-base font-bold text-slate-900">
-                {cashflowAddType === 'SALE' ? '🟢 Add Sale Record' : '🔴 Add Expense Record'}
+                {editingCashflow
+                  ? cashflowAddType === 'SALE'
+                    ? 'Edit Sale Record'
+                    : 'Edit Expense Record'
+                  : cashflowAddType === 'SALE'
+                  ? 'Add Sale Record'
+                  : 'Add Expense Record'}
               </h2>
               <button
+                type="button"
+                disabled={isUploadingBillPhoto}
                 onClick={() => setShowAddCashflowModal(false)}
-                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl"
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-xl disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleAddCashflow} className="p-5 space-y-4">
+            <form onSubmit={handleSaveCashflow} className="p-5 space-y-4 overflow-y-auto">
               {/* Type Switcher */}
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-2xl">
                 <button
                   type="button"
                   onClick={() => {
                     setCashflowAddType('SALE');
-                    setCfCategory(SALE_CATEGORIES[0]);
+                    if (!SALE_CATEGORIES.includes(cfCategory)) {
+                      setCfCategory(SALE_CATEGORIES[0]);
+                    }
                   }}
                   className={`py-2 rounded-xl text-xs font-bold transition-all ${
                     cashflowAddType === 'SALE'
@@ -648,13 +801,15 @@ export const TransactionsScreen: React.FC = () => {
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  🟢 Sale (Revenue)
+                  Sale (Revenue)
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     setCashflowAddType('EXPENSE');
-                    setCfCategory(EXPENSE_CATEGORIES[0]);
+                    if (!EXPENSE_CATEGORIES.includes(cfCategory)) {
+                      setCfCategory(EXPENSE_CATEGORIES[0]);
+                    }
                   }}
                   className={`py-2 rounded-xl text-xs font-bold transition-all ${
                     cashflowAddType === 'EXPENSE'
@@ -662,7 +817,7 @@ export const TransactionsScreen: React.FC = () => {
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  🔴 Expense (Cost)
+                  Expense (Cost)
                 </button>
               </div>
 
@@ -689,6 +844,10 @@ export const TransactionsScreen: React.FC = () => {
                     onChange={(e) => setCfCategory(e.target.value)}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   >
+                    {!(cashflowAddType === 'SALE' ? SALE_CATEGORIES : EXPENSE_CATEGORIES).includes(
+                      cfCategory
+                    ) &&
+                      cfCategory && <option value={cfCategory}>{cfCategory}</option>}
                     {(cashflowAddType === 'SALE' ? SALE_CATEGORIES : EXPENSE_CATEGORIES).map(
                       (cat) => (
                         <option key={cat} value={cat}>
@@ -753,29 +912,179 @@ export const TransactionsScreen: React.FC = () => {
                 />
               </div>
 
-              <div className="pt-2 flex justify-end gap-2">
+              {/* Bill / Receipt Photo Upload Section */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-800">
+                    {cashflowAddType === 'SALE' ? 'Sale Bill Photo (Optional)' : 'Expense Bill Photo (Optional)'}
+                  </span>
+                  {cfBillPhotoUrl && !isUploadingBillPhoto && (
+                    <button
+                      type="button"
+                      onClick={() => setCfBillPhotoUrl('')}
+                      className="text-[11px] font-bold text-rose-600 hover:text-rose-700"
+                    >
+                      Remove Photo
+                    </button>
+                  )}
+                </div>
+
+                {cfBillPhotoUrl && (
+                  <div className="rounded-xl border border-slate-200 bg-white p-2 flex items-center justify-center">
+                    <img
+                      src={cfBillPhotoUrl}
+                      alt="Attached bill preview"
+                      className="max-h-44 w-auto object-contain rounded-lg"
+                    />
+                  </div>
+                )}
+
+                {billUploadError && (
+                  <p className="text-[11px] font-semibold text-rose-600">{billUploadError}</p>
+                )}
+
+                <input
+                  ref={galleryInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={handleBillPhotoFileChange}
+                />
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={handleBillPhotoFileChange}
+                />
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={isUploadingBillPhoto}
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="py-2 px-3 bg-white hover:bg-blue-50 border border-slate-300 hover:border-blue-400 text-slate-700 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {isUploadingBillPhoto ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                    ) : (
+                      <ImageIcon className="w-3.5 h-3.5 text-blue-600" />
+                    )}
+                    <span>{cfBillPhotoUrl ? 'Replace File' : 'Upload Bill'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isUploadingBillPhoto}
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="py-2 px-3 bg-white hover:bg-blue-50 border border-slate-300 hover:border-blue-400 text-slate-700 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {isUploadingBillPhoto ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                    ) : (
+                      <Camera className="w-3.5 h-3.5 text-blue-600" />
+                    )}
+                    <span>Take Photo</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-1 flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isUploadingBillPhoto}
                   onClick={() => setShowAddCashflowModal(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className={`px-5 py-2.5 text-xs font-bold text-white rounded-xl shadow-xs transition-colors ${
+                  disabled={isUploadingBillPhoto}
+                  className={`px-5 py-2.5 text-xs font-bold text-white rounded-xl shadow-xs transition-colors disabled:opacity-50 ${
                     cashflowAddType === 'SALE'
                       ? 'bg-emerald-600 hover:bg-emerald-700'
                       : 'bg-red-600 hover:bg-red-700'
                   }`}
                 >
-                  Save {cashflowAddType === 'SALE' ? 'Sale' : 'Expense'}
+                  {isUploadingBillPhoto
+                    ? 'Uploading Photo...'
+                    : editingCashflow
+                    ? 'Save Changes'
+                    : `Save ${cashflowAddType === 'SALE' ? 'Sale' : 'Expense'}`}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* Full Bill Photo Viewer Modal */}
+      {billViewerRecord && (() => {
+        const meta = parseCashflowNoteMeta(billViewerRecord.note);
+        if (!meta.billPhotoUrl) return null;
+        const isSale = billViewerRecord.type === 'SALE';
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setBillViewerRecord(null)}
+          >
+            <div
+              className="bg-white rounded-3xl w-full max-w-2xl max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold ${
+                        isSale ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'
+                      }`}
+                    >
+                      {isSale ? 'SALE BILL' : 'EXPENSE BILL'}
+                    </span>
+                    <span className="text-xs font-bold text-slate-500">{billViewerRecord.date}</span>
+                  </div>
+                  <h3 className="text-sm font-bold text-slate-900 truncate mt-1">
+                    {billViewerRecord.category} · {formatRupees(billViewerRecord.amount)}
+                  </h3>
+                  {meta.cleanNote && (
+                    <p className="text-xs text-slate-500 truncate">{meta.cleanNote}</p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <a
+                    href={meta.billPhotoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-2 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-xl transition-colors"
+                    title="Open original image in new tab"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setBillViewerRecord(null)}
+                    className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-xl transition-colors"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-900 flex items-center justify-center overflow-auto flex-1">
+                <img
+                  src={meta.billPhotoUrl}
+                  alt="Full bill receipt"
+                  className="max-h-[70vh] w-auto object-contain rounded-lg"
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
